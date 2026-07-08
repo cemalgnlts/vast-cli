@@ -39,20 +39,34 @@ The design splits the install into two layers:
 2. Fetch manifest over TLS.
 3. Verify sha256 **before** anything lands in `$ROOT`.
 4. Install + symlink: pinned `uv` provisions managed CPython 3.12 and installs
-   the published PyPI wheel into an isolated venv. **System Python is never
-   used, even if present.**
+   the release wheel — fetched from the same GitHub Release as the manifest
+   and verified against its sha256, so a just-published release is installable
+   immediately (no PyPI index propagation window) — into an isolated venv.
+   **System Python is never used, even if present.**
 
 ### Fail-closed guarantees
 
 - Whole script wrapped in `main()`, invoked on the **last line** — a truncated
   download executes nothing.
 - TLS-only downloads; uv tarball sha256 verified against the manifest before
-  unpacking. (Wheel integrity is delegated to uv: TLS + PyPI hashes.)
+  unpacking. The wheel is hash-pinned too: uv verifies the manifest's sha256
+  via the `#sha256=` URL fragment. (Version-pinned installs fall back to the
+  PyPI pin: uv's TLS + index hashes.)
 - Runs as root without complaint (no shared prefix — everything lands in the
   invoking user's `$HOME/.vastai`), since fresh VMs/containers are commonly root.
-- Unsupported platform or bad hash → exits cleanly pointing at pip.
-- PATH/completion edits only with consent at a real TTY; skippable via
-  `--no-modify-path`.
+- Unsupported platform, **glibc older than the floor** (2.31 — Ubuntu 20.04+/
+  Debian 11+), or bad hash → exits cleanly pointing at pip, before anything
+  lands in `$ROOT`.
+- PATH/completion edits default-on at a real TTY (no prompt, like uv/rustup);
+  skippable via `--no-modify-path`, never written non-interactively.
+- pip coexistence: pip stays the channel for the Python SDK, and its package
+  ships a `vastai` script too — the `vastai` *command* belongs to the managed
+  install. The rc gets one constant line sourcing `~/.vastai/env.sh` (the
+  rustup/uv pattern), which prepends `~/.local/bin` unless already first — so
+  precedence is asserted at every shell startup and a later pip install is
+  out-ranked without any re-run. rc files are append-only, never rewritten;
+  the coexistence warning prints only when the rc line couldn't be written
+  (non-interactive, `--no-modify-path`, unknown shell).
 
 ## 3. On-disk layout
 
@@ -64,6 +78,7 @@ Everything lives under `~/.vastai` (`VASTAI_INSTALL_DIR` overrides):
 │   ├── vastai   → ../env/bin/vastai   (fixed symlink; target never changes)
 │   └── uv                              (pinned bootstrap engine, internal)
 ├── env/                                (the single active venv — see §6)
+├── env.sh                              (sourced by the rc line: PATH precedence + completion)
 └── python/                             (uv-managed CPython 3.12, shared)
 ```
 
@@ -139,16 +154,9 @@ retargeting, no retention/GC, no offline-instant-rollback guarantee.
   downgrades," reusing the same install-and-swap. There is no separate rollback
   machinery and no kept-on-disk previous version.
 - Verification mirrors the installer: confirm the new env runs and reports the
-  expected version before swapping; wheel integrity comes from uv (TLS + PyPI
-  hashes), the uv binary itself from the manifest sha256 at install time.
-
-### Why keep `--version` rollback at all
-We release **daily**, so bad releases ship fairly often. Without a `--version`
-escape hatch a user who pulls a broken daily can only "uninstall, reinstall, and
-hope latest is fixed" — useless mid-incident. `--version` lets them pin to
-yesterday's known-good. It is cheap insurance *because* we release daily, and it
-costs nothing extra on top of single-version (the mechanism already exists for
-pinning).
+  expected version before swapping. Latest installs the manifest's hash-pinned
+  release wheel; `--version` pins use the PyPI pin (uv: TLS + index hashes).
+  The uv binary itself comes from the manifest sha256 at install time.
 
 ### Same-method discipline
 pip installs (which fail the managed-install check) get the correct
@@ -215,6 +223,7 @@ is.
 - `VASTAI_INSTALL_DIR` — override `~/.vastai`.
 - `VASTAI_CLI_BASE_URL` — manifest origin (dev/release verification).
 - `VASTAI_PIP_SPEC` — dev/CI: install from a local wheel path/URL.
+- `VASTAI_GLIBC_FLOOR` — override the minimum-glibc gate (default 2.31).
 - `VASTAI_NO_UPDATE_CHECK=1` — suppress the nudge.
 - `--no-modify-path` — skip PATH/completion edits.
 
@@ -229,9 +238,11 @@ is what CI users will reach for by analogy to uv.
 wheel. Pins the `uv` version and embeds per-platform sha256 fetched from uv's
 release assets — no floating tags anywhere in the supply chain. `install.type`
 is the seam that lets a frozen binary replace the wheel later with zero
-user-facing change; a future `wheel_url` field would let the CLI ship faster
-than the PyPI `vastai` package (attach the wheel to the Release, point installs
-there) — not enabled yet, one pipeline at a time.
+user-facing change. `wheel_url` points installs of `latest` at the wheel on
+the same Release — drafted, fully populated, then published, so a manifest
+can never advertise a version installers can't fetch. `--no-wheel-url` omits
+the field (dev manifests from a placeholder wheel); consumers fall back to
+the PyPI version pin, as do `--version` pins and pre-`wheel_url` releases.
 
 ## 12. Rollout (dark launch)
 
@@ -258,8 +269,8 @@ until launch.
 ## 13. Release runbook
 
 A release is triggered by pushing a `vX.Y.Z` tag — `python-publish.yml` then
-publishes to PyPI and attaches the installer assets via `publish_release.py
---ci`. The manual equivalent, for reference / break-glass (~10 min):
+publishes to PyPI and attaches the installer assets via `publish_release.py`.
+The manual equivalent, for reference / break-glass (~10 min):
 
 ```bash
 git tag v1.0.14 && git push origin v1.0.14         # existing CI publishes to PyPI
@@ -286,38 +297,23 @@ Rules the automation must enforce (a human must remember for now):
 - **Upload `install.sh` from the tagged commit**, not a dirty working tree.
 - Once redirects are live, **the asset upload *is* the deploy** — verify immediately.
 
-### `scripts/publish_release.py` (one orchestrator, human + CI)
+### `scripts/publish_release.py` (CI-only orchestrator)
 
-The four rules above are exactly the things a human forgets, so the runbook
-collapses into a single script — **one orchestrator both a human and CI invoke**,
-so the dangerous steps have one implementation, not a local copy plus a
-divergent YAML copy.
-
-```bash
-scripts/publish_release.py 1.0.14            # local: tag → wait for PyPI → manifest → gh release → verify
-scripts/publish_release.py 1.0.14 --ci       # CI: hash dist/*.whl → manifest → attach (tag/poll skipped)
-scripts/publish_release.py 1.0.14 --dry-run  # print every action, touch nothing
-```
+The four rules above are exactly the things a human forgets, so CI owns them:
+the script runs only in `python-publish.yml`, right after `poetry publish
+--build`, hashing the exact bytes in `dist/` that PyPI serves. It wraps the
+existing `make_manifest.py` (no duplicated logic), creates the Release as a
+draft, uploads all assets, then flips it live; re-runs use `gh release upload
+--clobber`. The workflow step is `python scripts/publish_release.py
+"${GITHUB_REF_NAME#v}"`; `--dry-run` prints every action and touches nothing.
 
 The version is always explicit (it's the tag the deployer chose). Computing the
 next version from the latest tag (`major|minor|patch`) is deliberately left out
 for now — pick the version when you tag.
 
-It wraps the existing `make_manifest.py` (no duplicated logic) and differs only
-by context:
-
-| | Local (manual window) | CI (`--ci`, on tag push) |
-|---|---|---|
-| Tag | script pushes it | already pushed (the trigger) |
-| Wheel to hash | `pip download` from PyPI after publish — **polls** until available | `dist/*.whl` from `poetry publish --build` — the exact published bytes, no wait |
-| `gh` auth | developer creds | `GITHUB_TOKEN` |
-
-Guardrails (because it triggers irreversible, outward actions): refuse on a
-dirty tree / wrong branch; refuse if the tag already exists (re-runs use
-`gh release upload --clobber`); confirm before the tag push and
-`gh release create` unless `--yes`/`--ci`; baked-in post-upload verification
-(install via the Release URL → `vastai --version`). PR 2's workflow step then
-reduces to `python scripts/publish_release.py "${GITHUB_REF_NAME#v}" --ci`.
+A local mode (tag → poll PyPI → attach → verify) existed while CI was being
+proven and was removed once tag-push releases were the only path used; the
+manual runbook above is the break-glass fallback.
 
 (Named `publish_release.py`, not `publish_update.py`: it publishes a *release* —
 `install.sh` + both manifests as Release assets — not "an update.")
@@ -342,6 +338,18 @@ reduces to `python scripts/publish_release.py "${GITHUB_REF_NAME#v}" --ci`.
   are explicit later-phase options.
 - No guard against downgrading below the first update-capable release —
   deliberate: low-probability, low-severity; recovery is a reinstall.
-- Release orchestration is one script (`scripts/publish_release.py`, §13) shared
-  by humans and CI — not a local helper plus a separate CI YAML copy. Lands in
-  PR 2 to keep PR 1 a no-op.
+- Release orchestration is one script (`scripts/publish_release.py`, §13) run
+  by CI on tag push — not orchestration logic spread across YAML. Its former
+  local mode was removed once tag-push releases proved out; break-glass is the
+  manual runbook.
+- **Platform support floor: glibc ≥ 2.31** (Ubuntu 20.04+/Debian 11+). Older
+  systems (18.04 = 2.27, CentOS 7 = 2.17) lack wheels for some deps under the
+  pinned CPython, so `install.sh` detects glibc and bails cleanly to pip rather
+  than failing mid-build. Override with `VASTAI_GLIBC_FLOOR` (also a test seam).
+- **musl/Alpine is supported, and that constrains deps.** musl detection keys off
+  the `ld-musl-*` loader, not `ldd --version` (musl's `ldd` exits non-zero, which
+  `set -o pipefail` turned into a silent mis-detect → glibc uv on musl). Support
+  is real only because every native dep ships musllinux wheels — which is why
+  `psutil` is pinned `~=7.0` (6.x had no musl wheels). New native deps must have
+  musl wheels or alpine breaks; the `installer-ci` OS matrix (incl. `alpine:latest`)
+  gates this, triggered on `pyproject.toml` changes.
